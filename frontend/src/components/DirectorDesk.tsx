@@ -101,7 +101,18 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
               <div className="big-title">
                 <b>{nxt.id}</b> {nxt.title}
                 {nxt.must_play && <span className="tag hard">必播</span>}
+                {nxt.status === "interrupted" && <span className="tag hard">被打断续播</span>}
               </div>
+              {nxt.status === "interrupted" && (
+                <div className="info-box">
+                  该段在 {mmss(nxt.interrupted_offset_sec ?? 0)} 处被应急插播打断；
+                  {nxt.resume_offset_sec !== null
+                    ? `已安排从 ${mmss(nxt.resume_offset_sec)} 处续播（剩余 ${mmss(nxt.duration_sec - nxt.resume_offset_sec)}）。`
+                    : nxt.resume_class === "prerecorded"
+                      ? "待制片人在「恢复编排」选择安全起点。"
+                      : "待主持人在「主持提纲」确认续接位置。"}
+                </div>
+              )}
               <div className="kv">
                 <span>计划开始</span>
                 <b>{fmt(nxt.plan_start_sec)}</b>
@@ -133,7 +144,7 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
                   className="btn btn-primary big"
                   onClick={async () => run("/api/director/start", { segment_id: nxt.id })}
                 >
-                  开始播出 {nxt.id}
+                  {nxt.status === "interrupted" ? `续播 ${nxt.id}` : `开始播出 ${nxt.id}`}
                 </button>
               )}
               {state.recovery.gap_sec < 0 && (

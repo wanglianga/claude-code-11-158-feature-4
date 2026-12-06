@@ -7,8 +7,23 @@ type Run = <T = any>(path: string, body?: unknown, method?: string) => Promise<T
 export default function HostDesk({ state, run }: { state: AppState; run: Run }) {
   const current = state.current;
   const upcoming = state.schedule;
+  const intr = state.interrupted;
   return (
     <div className="host">
+      {intr && intr.resume_class !== "prerecorded" && (
+        <ResumeCard key={`${intr.id}-${intr.interrupted_offset_sec}`} seg={intr} run={run} />
+      )}
+      {intr && intr.resume_class === "prerecorded" && (
+        <section className="card">
+          <div className="card-head">
+            <h2>被打断的预录段</h2>
+            <span className="pill warn">待制片安排</span>
+          </div>
+          <p className="muted">
+            {intr.id}「{intr.title}」为预录段，由制片人在「恢复编排」选择安全起点重播，无需主持确认续接。
+          </p>
+        </section>
+      )}
       {current && (
         <section className="card current-host">
           <div className="card-head">
@@ -34,6 +49,72 @@ export default function HostDesk({ state, run }: { state: AppState; run: Run }) 
         </p>
       </section>
     </div>
+  );
+}
+
+function ResumeCard({ seg, run }: { seg: Segment; run: Run }) {
+  const cut = Math.floor(seg.interrupted_offset_sec ?? 0);
+  const [offset, setOffset] = useState(cut);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const arranged = seg.resume_offset_sec !== null;
+
+  async function confirm() {
+    setBusy(true);
+    await run(`/api/segments/${seg.id}/resume/confirm`, { offset_sec: Number(offset), note: note || null });
+    setBusy(false);
+  }
+
+  return (
+    <section className="card resume-card">
+      <div className="card-head">
+        <h2>续接确认 · {seg.id} {seg.title}</h2>
+        <span className={`pill ${arranged ? "ok" : "warn"}`}>{arranged ? "已确认" : "待主持确认"}</span>
+      </div>
+      <p className="muted small">
+        该段在 {mmss(seg.interrupted_offset_sec ?? 0)} 处被应急插播打断。
+        请确认从哪一秒续接（通常为被打断处，也可回退到某个问题重问）。
+      </p>
+      {arranged ? (
+        <div className="info-box">
+          已确认从 {mmss(seg.resume_offset_sec)} 处续接{seg.resume_note ? `：${seg.resume_note}` : ""}。
+        </div>
+      ) : (
+        <>
+          <div className="row gap wrap">
+            <label>
+              续接位置（秒，0–{Math.floor(seg.duration_sec - 1)}）
+              <input
+                className="input num"
+                type="number"
+                min={0}
+                max={Math.floor(seg.duration_sec - 1)}
+                value={offset}
+                onChange={(e) => setOffset(Number(e.target.value))}
+              />
+            </label>
+            <button className="btn btn-ghost" onClick={() => setOffset(cut)}>
+              用被打断处 {mmss(cut)}
+            </button>
+          </div>
+          <input
+            className="input"
+            placeholder="备注（可选），例如：从第二问继续"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <div className="row gap">
+            <button
+              className="btn btn-primary"
+              disabled={busy || offset < 0 || offset >= seg.duration_sec}
+              onClick={confirm}
+            >
+              确认续接位置
+            </button>
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 

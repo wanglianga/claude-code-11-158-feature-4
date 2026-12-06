@@ -251,3 +251,36 @@ h2 { font-size: 15px; margin: 0; letter-spacing: .3px; }
 
 .demo-advance, .demo-audio { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; background: rgba(124,92,255,.05); }
 .demo-audio audio { width: 260px; margin-top: 4px; }
+
+/* emergency */
+.emergency-banner { display: flex; align-items: center; gap: 8px; padding: 9px 16px; background: rgba(255,59,59,.14); border-bottom: 1px solid rgba(255,59,59,.4); font-size: 13px; }
+.emergency-banner.calm { background: rgba(230,179,30,.1); border-bottom-color: rgba(230,179,30,.35); }
+.notice-card { background: var(--card2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 8px 0; display: flex; flex-direction: column; gap: 4px; }
+.notice-card .notice-body { white-space: pre-wrap; font-family: inherit; background: #0e1720; padding: 8px 10px; border-radius: 8px; font-size: 13px; margin: 2px 0; }
+.notice-card.cmd-executing { border-color: rgba(255,59,59,.45); }
+.form-grid { display: flex; flex-direction: column; gap: 10px; }
+.form-grid label, .recovery label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.check { display: flex; flex-direction: row !important; align-items: center; gap: 6px; font-size: 13px; color: var(--text) !important; }
+.mono { font-family: monospace; font-size: 12px; }
+.row.wrap { flex-wrap: wrap; }
+.input.grow { flex: 1; }
+.officers { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+.officer { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card2); font-size: 13px; }
+.officer.online { border-color: rgba(56,193,114,.45); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: #4a5a6a; display: inline-block; }
+.dot.on { background: var(--ok); box-shadow: 0 0 6px rgba(56,193,114,.8); }
+.station-strip { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+.station { flex: 1; min-width: 170px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--card2); }
+.station.emergency { border-color: rgba(255,59,59,.5); background: rgba(255,59,59,.07); }
+.station-source { font-weight: 700; font-size: 13px; margin-top: 4px; }
+.station-source.emergency { color: #ff7676; }
+.station-source.program { color: var(--ok); }
+.quorum-box { margin-top: 8px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; display: flex; flex-direction: column; gap: 6px; }
+.card.executing { border-color: rgba(255,59,59,.5); }
+.live-text { color: #ff7676; font-weight: 700; }
+.timeline { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; }
+.tl-item { font-size: 13px; display: flex; gap: 10px; align-items: baseline; }
+.tl-time { font-family: monospace; color: var(--accent); font-size: 12px; min-width: 64px; }
+.interrupted-box { border: 1px solid rgba(230,179,30,.45); background: rgba(230,179,30,.08); border-radius: 10px; padding: 12px 14px; }
+.interrupted-box h2 { margin-top: 0; }
+.resume-card { border-color: rgba(230,179,30,.5); }

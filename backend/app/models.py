@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Literal
 
 from fastapi import Depends, Header, HTTPException, Query, Request
@@ -14,6 +15,9 @@ ROLE_LABEL = {
     "reporter": "记者",
     "host": "主持人",
     "director": "导播",
+    "editor": "应急编辑",
+    "signatory": "签发员",
+    "duty": "值班员",
 }
 
 
@@ -25,6 +29,10 @@ def user_from_token(token: str | None):
         row = conn.execute(
             "SELECT id,name,role,title,token FROM users WHERE token=?", (token,)
         ).fetchone()
+        if row:
+            # 在线状态：任何一次已认证调用都刷新“最后在线”时间，供值班会签判断在线人数
+            conn.execute("UPDATE users SET last_seen_ms=? WHERE id=?",
+                         (int(time.time() * 1000), row["id"]))
     finally:
         conn.close()
     if not row:
@@ -123,3 +131,45 @@ class ClockPauseIn(BaseModel):
 class ClockAdvanceIn(BaseModel):
     seconds: int = Field(ge=1, le=900)
     note: str | None = None
+
+
+# ---------------------------------------------------------------- emergency
+class NoticeIn(BaseModel):
+    region: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=4000)
+    station_ids: list[str] = Field(min_length=1, max_length=16)
+    valid_from_sec: float = Field(ge=0)
+    valid_to_sec: float = Field(ge=1)
+    max_air_sec: int = Field(ge=10, le=3600)
+
+
+class CorrectionIn(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+    correction_note: str = Field(min_length=1, max_length=1000)
+    station_ids: list[str] | None = None
+    valid_from_sec: float | None = None
+    valid_to_sec: float | None = None
+    max_air_sec: int | None = Field(default=None, ge=10, le=3600)
+
+
+class ConsentIn(BaseModel):
+    consent_id: str = Field(min_length=8, max_length=64)
+    intent: Literal["start", "stop"]
+    body_hash: str = Field(min_length=1, max_length=64)
+
+
+class RevokeIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class ResumeConfirmIn(BaseModel):
+    offset_sec: float = Field(ge=0, le=3600)
+    note: str | None = None
+
+
+class SafePointIn(BaseModel):
+    offset_sec: float = Field(ge=0, le=3600)
+
+
+class AbandonIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)

@@ -24,6 +24,8 @@ export const STATUS_LABEL: Record<string, string> = {
   airing: "在播",
   aired: "已播",
   withdrawn: "已撤出",
+  interrupted: "被打断",
+  missed: "硬点缺播",
 };
 
 export const SCRIPT_LABEL: Record<string, string> = {
@@ -44,6 +46,9 @@ export const EVENT_LABEL: Record<string, string> = {
   clock: "时钟",
   segment_start: "开始播出",
   segment_stop: "结束播出",
+  segment_resume: "续播",
+  segment_interrupted: "被打断",
+  segment_missed: "硬点缺播",
   script_submitted: "稿件提交",
   script_returned: "稿件退回",
   late_script: "迟交稿",
@@ -58,7 +63,26 @@ export const EVENT_LABEL: Record<string, string> = {
   prep_after_withdraw: "撤后消息",
   override_request: "临时处置",
   override_ack: "处置受理",
+  resume_confirmed: "续接确认",
+  resume_safe_point: "安全起点",
+  resume_abandoned: "不再续播",
+  emergency_draft: "应急草稿",
+  emergency_signed: "应急签发",
+  emergency_revoked: "应急撤销",
+  emergency_correction_draft: "更正草稿",
+  emergency_superseded: "命令被替代",
+  emergency_consent: "值班同意",
+  emergency_start: "应急开播",
+  emergency_stop: "应急结束",
+  emergency_auto_stop: "超时切回",
+  emergency_expired: "命令过期",
   note: "备注",
+};
+
+export const RESUME_CLASS_LABEL: Record<string, string> = {
+  talk: "访谈/直播类",
+  prerecorded: "预录段",
+  hardpoint: "硬点段",
 };
 
 export function segClass(status: string): string {

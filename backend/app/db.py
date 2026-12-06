@@ -18,9 +18,10 @@ PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('producer','reporter','host','director')),
+  role TEXT NOT NULL CHECK (role IN ('producer','reporter','host','director','editor','signatory','duty')),
   title TEXT NOT NULL,
-  token TEXT NOT NULL UNIQUE
+  token TEXT NOT NULL UNIQUE,
+  last_seen_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS programs (
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS segments (
   baseline_start_sec INTEGER NOT NULL,
   baseline_end_sec INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'planned'
-    CHECK (status IN ('planned','airing','aired','withdrawn')),
+    CHECK (status IN ('planned','airing','aired','withdrawn','interrupted','missed')),
   script_status TEXT NOT NULL DEFAULT 'draft'
     CHECK (script_status IN ('draft','submitted','returned')),
   script_text TEXT NOT NULL DEFAULT '',
@@ -79,11 +80,23 @@ CREATE TABLE IF NOT EXISTS segments (
   disposition TEXT,
   unplayed_reason TEXT,
   note TEXT,
+  resume_class TEXT NOT NULL DEFAULT 'talk'
+    CHECK (resume_class IN ('talk','prerecorded','hardpoint')),
+  safe_points TEXT NOT NULL DEFAULT '[]',
+  interrupted_offset_sec REAL,
+  resume_offset_sec REAL,
+  resume_note TEXT,
+  resume_by TEXT,
   UNIQUE (program_id, seq)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_airing_segment
   ON segments(program_id) WHERE status = 'airing';
+
+-- At most one segment may await a resume decision; abandoned interruptions keep
+-- their status but carry disposition='not_resumed' and stay out of this index.
+CREATE UNIQUE INDEX IF NOT EXISTS one_interrupted_segment
+  ON segments(program_id) WHERE status = 'interrupted' AND disposition IS NULL;
 
 CREATE TABLE IF NOT EXISTS facts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,6 +111,8 @@ CREATE TABLE IF NOT EXISTS facts (
   outline_version INTEGER NOT NULL DEFAULT 0,
   started_by TEXT,
   stopped_by TEXT,
+  interrupted INTEGER NOT NULL DEFAULT 0,
+  resumed_from_sec REAL,
   note TEXT
 );
 
@@ -143,6 +158,96 @@ CREATE TABLE IF NOT EXISTS approvals (
   items_json TEXT NOT NULL,
   note TEXT
 );
+
+-- ---------------------------------------------------------------- emergency
+-- 应急插播：通知（可编辑的拟稿）与命令（签发后的不可改快照）分离。
+
+CREATE TABLE IF NOT EXISTS stations (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  freq TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS emergency_notices (
+  id TEXT PRIMARY KEY,
+  region TEXT NOT NULL,
+  body TEXT NOT NULL,
+  stations_json TEXT NOT NULL,
+  valid_from_sec REAL NOT NULL,
+  valid_to_sec REAL NOT NULL,
+  max_air_sec INTEGER NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'draft'
+    CHECK (status IN ('draft','signed','revoked','superseded')),
+  created_by TEXT NOT NULL,
+  created_at_sec REAL NOT NULL,
+  signed_by TEXT,
+  signed_at_sec REAL,
+  supersedes_notice_id TEXT,
+  superseded_by_notice_id TEXT,
+  correction_note TEXT,
+  revoked_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS emergency_commands (
+  id TEXT PRIMARY KEY,
+  notice_id TEXT NOT NULL REFERENCES emergency_notices(id),
+  region TEXT NOT NULL,
+  body TEXT NOT NULL,
+  stations_json TEXT NOT NULL,
+  valid_from_sec REAL NOT NULL,
+  valid_to_sec REAL NOT NULL,
+  max_air_sec INTEGER NOT NULL,
+  body_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'signed'
+    CHECK (status IN ('signed','executing','completed','revoked','superseded','expired')),
+  signed_by TEXT NOT NULL,
+  signed_at_sec REAL NOT NULL,
+  supersedes_command_id TEXT,
+  superseded_by_command_id TEXT,
+  correction_note TEXT,
+  started_at_sec REAL,
+  ended_at_sec REAL,
+  end_reason TEXT,
+  revoked_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS emergency_consents (
+  id TEXT PRIMARY KEY,
+  command_id TEXT NOT NULL REFERENCES emergency_commands(id),
+  intent TEXT NOT NULL CHECK (intent IN ('start','stop')),
+  body_hash TEXT NOT NULL,
+  officer_id TEXT NOT NULL,
+  officer_name TEXT NOT NULL,
+  at_sec REAL NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS consent_lookup
+  ON emergency_consents(command_id, intent, body_hash);
+
+CREATE TABLE IF NOT EXISTS emergency_actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  command_id TEXT NOT NULL REFERENCES emergency_commands(id),
+  type TEXT NOT NULL,
+  at_sec REAL NOT NULL,
+  actors_json TEXT NOT NULL DEFAULT '[]',
+  detail_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS station_intervals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  station_id TEXT NOT NULL REFERENCES stations(id),
+  command_id TEXT NOT NULL REFERENCES emergency_commands(id),
+  start_sec REAL NOT NULL,
+  end_sec REAL,
+  end_reason TEXT,
+  corrected_by TEXT
+);
+
+-- 共享控制端保证每台同一时刻只有一个实际来源：每台最多一条未结束区间。
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_interval
+  ON station_intervals(station_id) WHERE end_sec IS NULL;
 """
 
 
@@ -219,6 +324,45 @@ USERS = [
     ("host-1", "林岚", "host", "主持人", "host-token"),
     ("dir-1", "赵野", "director", "导播", "dir1-token"),
     ("dir-2", "韩松", "director", "导播", "dir2-token"),
+    ("edit-1", "何畅", "editor", "应急编辑", "edit-token"),
+    ("sign-1", "郑重", "signatory", "签发员", "sign-token"),
+    ("duty-1", "秦川", "duty", "值班员（应急资格）", "duty1-token"),
+    ("duty-2", "罗斌", "duty", "值班员（应急资格）", "duty2-token"),
+    ("duty-3", "白露", "duty", "值班员（应急资格）", "duty3-token"),
+]
+
+# 虚构台站：共享节目音源控制端管理的播出出口
+STATIONS = [
+    ("ST-1", "新闻综合广播", "FM 98.6"),
+    ("ST-2", "交通之声", "FM 104.3"),
+    ("ST-3", "经济之声", "AM 1143"),
+]
+
+# 段类型决定被打断后的恢复方式：
+#   talk        访谈/直播类 → 由主持人确认续接位置
+#   prerecorded 预录段     → 可按事先标记的安全起点重播
+#   hardpoint   硬点段     → 错过即登记缺播，不补播
+RESUME_CLASS = {
+    "S01": "talk", "S02": "talk", "S03": "prerecorded", "S04": "talk",
+    "S05": "talk", "S06": "prerecorded", "S07": "talk", "S08": "talk",
+    "S09": "talk", "S10": "talk", "S11": "prerecorded", "S12": "hardpoint",
+}
+
+SAFE_POINTS = {
+    "S03": [{"sec": 0, "label": "片头安全点"}, {"sec": 150, "label": "第一段落落幅"},
+            {"sec": 300, "label": "第二段落落幅"}],
+    "S06": [{"sec": 0, "label": "片头安全点"}, {"sec": 90, "label": "出行提示段起点"}],
+    "S11": [{"sec": 0, "label": "资讯片头"}, {"sec": 60, "label": "第二条起点"}],
+}
+
+# 演示用虚构应急通知（草稿，等待签发；全部文本均为虚构，不对接真实预警系统）
+SEED_NOTICES = [
+    dict(id="EN-001", region="滨江区（虚构区域）",
+         body=("【虚构演练文本】滨江路沿线模拟管制的应急插播样例：请沿江低洼处居民"
+               "按社区引导有序转移，勿信谣传谣。本通知全部内容均为虚构，仅用于演示"
+               "应急插播办理流程，不对应任何真实事件。"),
+         stations=["ST-1", "ST-2", "ST-3"],
+         valid_from=12 * 3600 + 4 * 60, valid_to=12 * 3600 + 30 * 60, max_air=180),
 ]
 
 
@@ -357,8 +501,9 @@ def init_db(path: str | None = None) -> None:
                     """INSERT INTO segments (id,program_id,seq,title,kind,owner_id,host_id,expected_sec,
                     duration_sec,min_sec,can_withdraw,must_play,compressible,baseline_start_sec,
                     baseline_end_sec,status,script_status,script_text,script_version,script_submitted_sec,
-                    audio_ready,outline_status,outline_text,outline_points,outline_diff,outline_version)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    audio_ready,outline_status,outline_text,outline_points,outline_diff,outline_version,
+                    resume_class,safe_points)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (s["id"], PROGRAM_ID, s["seq"], s["title"], s["kind"], s["owner"], s["host"],
                      s["expected"], s["expected"], s["minimum"], s["withdraw"], s["must"],
                      s["compress"], s["bstart"], s["bend"], s["status"], s["sstatus"],
@@ -367,7 +512,9 @@ def init_db(path: str | None = None) -> None:
                      s["aver"], s["ostatus"], s["otext"],
                      json.dumps(s.get("points", []), ensure_ascii=False),
                      json.dumps([], ensure_ascii=False),
-                     1 if s["ostatus"] == "confirmed" else 0),
+                     1 if s["ostatus"] == "confirmed" else 0,
+                     RESUME_CLASS.get(s["id"], "talk"),
+                     json.dumps(SAFE_POINTS.get(s["id"], []), ensure_ascii=False)),
                 )
                 if s["sstatus"] == "submitted":
                     conn.execute(
@@ -411,5 +558,22 @@ def init_db(path: str | None = None) -> None:
                     " VALUES (?,?,?,?,?,?)",
                     (CLOCK_BASE_SEC, "prod-1", "沈婧", type_, sid, msg),
                 )
+            for stid, name, freq in STATIONS:
+                conn.execute("INSERT INTO stations (id,name,freq) VALUES (?,?,?)",
+                             (stid, name, freq))
+            for n in SEED_NOTICES:
+                conn.execute(
+                    """INSERT INTO emergency_notices (id,region,body,stations_json,valid_from_sec,
+                    valid_to_sec,max_air_sec,status,created_by,created_at_sec)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (n["id"], n["region"], n["body"], json.dumps(n["stations"], ensure_ascii=False),
+                     n["valid_from"], n["valid_to"], n["max_air"], "draft", "edit-1", CLOCK_BASE_SEC),
+                )
+            conn.execute(
+                "INSERT INTO events (at_sec,actor_id,actor_name,type,message) VALUES (?,?,?,?,?)",
+                (CLOCK_BASE_SEC, "edit-1", "何畅", "emergency_draft",
+                 "应急编辑草拟通知 EN-001（滨江区·虚构文本），适用 3 个台，待签发员签发；"
+                 "未签发不得开播。"),
+            )
     finally:
         conn.close()

@@ -18,6 +18,10 @@ def load_segment(row) -> dict:
         d["outline_diff"] = json.loads(d.pop("outline_diff") or "[]")
     except ValueError:
         d["outline_diff"] = []
+    try:
+        d["safe_points"] = json.loads(d.get("safe_points") or "[]")
+    except ValueError:
+        d["safe_points"] = []
     return d
 
 
@@ -33,10 +37,29 @@ def readiness(seg: dict) -> dict:
         return {"ready": False, "blocked": True, "reasons": [
             {"code": "status", "message": "该段已结束，不能再开始"}
         ]}
+    if seg["status"] == "missed":
+        return {"ready": False, "blocked": True, "reasons": [
+            {"code": "status", "message": "已错过 12:12 硬点，登记缺播，不再安排播出"}
+        ]}
     if seg["status"] == "airing":
         return {"ready": False, "blocked": True, "reasons": [
             {"code": "status", "message": "该段正在播出"}
         ]}
+    if seg["status"] == "interrupted":
+        if seg.get("disposition") == "not_resumed":
+            return {"ready": False, "blocked": True, "reasons": [
+                {"code": "status", "message": "被应急插播打断后已登记不再续播"}
+            ]}
+        if seg.get("resume_offset_sec") is None:
+            msg = {
+                "talk": "被应急插播打断，待主持人确认续接位置",
+                "prerecorded": "被应急插播打断，待制片人选择安全起点重播",
+                "hardpoint": "被应急插播打断，待确认续接或登记缺播",
+            }.get(seg.get("resume_class"), "被应急插播打断，待安排续接")
+            return {"ready": False, "blocked": True, "reasons": [
+                {"code": "resume", "message": msg}
+            ]}
+        return {"ready": True, "blocked": False, "reasons": []}
     if seg["script_status"] != "submitted":
         reasons.append({"code": "script", "message": "稿件未提交",
                         "detail": "记者尚未交稿" if seg["script_status"] == "draft" else "稿件已被退回，需重新提交"})

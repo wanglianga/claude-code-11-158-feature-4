@@ -16,9 +16,11 @@ from .db import (
     HARD_POINT_SEC, PROGRAM_ID, add_todo, bump_version, clock_now, connect, init_db,
     log_event, set_clock, write_tx,
 )
+from . import emergency as emg
 from .models import (
-    ApproveIn, AudioIn, ClockAdvanceIn, ClockPauseIn, ManualPlanIn, OutlineIn, OverrideIn, ReorderIn,
-    ReturnIn, ScriptIn, StartIn, StopIn, TodoIn, current_user, require, ROLE_LABEL,
+    AbandonIn, ApproveIn, AudioIn, ClockAdvanceIn, ClockPauseIn, ManualPlanIn, OutlineIn,
+    OverrideIn, ReorderIn, ResumeConfirmIn, ReturnIn, SafePointIn, ScriptIn, StartIn,
+    StopIn, TodoIn, current_user, require, ROLE_LABEL,
 )
 from .recovery import build_recovery, compress_points, fmt, fmt_mmss, points_of
 from .serialize import (
@@ -35,10 +37,11 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="广播直播编务协作台",
-        description="串联单、稿件、提纲、导播播出与硬点恢复建议。",
-        version="1.0.0",
+        description="串联单、稿件、提纲、导播播出与硬点恢复建议；应急插播办理与会签执行。",
+        version="1.1.0",
         lifespan=lifespan,
     )
+    app.include_router(emg.router)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -64,13 +67,29 @@ def create_app() -> FastAPI:
                 (current["id"],)).fetchone()
             if f and f["actual_start_sec"] is not None:
                 return max(now, float(f["actual_start_sec"]) + float(current["duration_sec"]))
+        intr = emg.unresolved_interrupted(conn)
+        if intr and intr["resume_offset_sec"] is not None:
+            remaining = float(intr["duration_sec"]) - float(intr["resume_offset_sec"])
+            return max(now, now + max(0.0, remaining))
         return now
+
+    def recovery_rows(conn) -> list[dict]:
+        """Rows for recovery math: an arranged interrupted segment leads with its remaining time."""
+        rows: list[dict] = []
+        intr = emg.unresolved_interrupted(conn)
+        if intr and intr["resume_offset_sec"] is not None:
+            remaining = max(0, int(intr["duration_sec"]) - int(intr["resume_offset_sec"]))
+            if remaining > 0:
+                rows.append({**intr, "duration_sec": remaining,
+                             "compressible": 0, "can_withdraw": 0, "min_sec": 0})
+        rows += planned_segments(conn)
+        return rows
 
     def recovery_view(conn) -> dict:
         p = dict(conn.execute(
             "SELECT hardpoint_sec FROM programs WHERE id=?", (PROGRAM_ID,)).fetchone())
-        planned = planned_segments(conn)
-        return build_recovery(planned, int(plan_anchor(conn)), int(p["hardpoint_sec"]), 0)
+        return build_recovery(recovery_rows(conn), int(plan_anchor(conn)),
+                              int(p["hardpoint_sec"]), 0)
 
     def list_events(conn, limit: int = 80) -> list[dict]:
         rows = conn.execute(
@@ -114,6 +133,7 @@ def create_app() -> FastAPI:
         return out
 
     def state_payload(conn, user) -> dict:
+        emg.sweep_if_needed(conn)
         p = program_state(conn)
         segments = load_segments(conn)
         current = current_airing(conn)
@@ -133,6 +153,11 @@ def create_app() -> FastAPI:
         anchor = float(p["now_sec"])
         if current and cur_start is not None:
             anchor = max(anchor, float(cur_start) + float(current["duration_sec"]))
+        intr = emg.unresolved_interrupted(conn)
+        if not current and intr and intr["resume_offset_sec"] is not None:
+            # 已安排续接的被打断段先从当前时钟续播剩余时长，后续计划依次顺延
+            anchor = float(p["now_sec"]) + max(
+                0.0, float(intr["duration_sec"]) - float(intr["resume_offset_sec"]))
         planned = [s for s in segments if s["status"] == "planned"]
         sched = schedule_rows(planned, anchor)
         by_id = {s["id"]: s for s in sched}
@@ -140,11 +165,19 @@ def create_app() -> FastAPI:
             if s["id"] in by_id:
                 s["plan_start_sec"] = by_id[s["id"]]["plan_start_sec"]
                 s["plan_end_sec"] = by_id[s["id"]]["plan_end_sec"]
-        nxt = ({**segment_view(planned[0], p["now_sec"]),
-                "plan_start_sec": by_id[planned[0]["id"]]["plan_start_sec"],
-                "plan_end_sec": by_id[planned[0]["id"]]["plan_end_sec"]}
-               if planned else None)
-        rec = build_recovery(planned, int(anchor), int(p["hardpoint_sec"]),
+        if intr:
+            intr_remaining = (max(0.0, float(intr["duration_sec"]) - float(intr["resume_offset_sec"]))
+                              if intr["resume_offset_sec"] is not None else None)
+            nxt = {**segment_view(intr, p["now_sec"]),
+                   "plan_start_sec": p["now_sec"],
+                   "plan_end_sec": (p["now_sec"] + intr_remaining)
+                   if intr_remaining is not None else None}
+        else:
+            nxt = ({**segment_view(planned[0], p["now_sec"]),
+                    "plan_start_sec": by_id[planned[0]["id"]]["plan_start_sec"],
+                    "plan_end_sec": by_id[planned[0]["id"]]["plan_end_sec"]}
+                   if planned else None)
+        rec = build_recovery(recovery_rows(conn), int(anchor), int(p["hardpoint_sec"]),
                              sum(int(s["min_sec"]) for s in planned if s["must_play"]))
         p["plan_anchor_sec"] = anchor
         return {
@@ -159,11 +192,13 @@ def create_app() -> FastAPI:
             ],
             "current": current,
             "next": nxt,
+            "interrupted": segment_view(intr, p["now_sec"]) if intr else None,
             "facts": list_facts(conn),
             "events": list_events(conn),
             "todos": list_todos(conn),
             "approvals": list_approvals(conn),
             "recovery": rec,
+            "emergency": emg.emergency_state(conn),
             "elapsed_live_sec": (p["now_sec"] - cur_start) if cur_start else None,
         }
 
@@ -295,15 +330,16 @@ def create_app() -> FastAPI:
                               "已记录归档，不改变播出安排", sid)
                     add_todo(c, now, f"「{seg['title']}」已撤，仍收到迟交稿件，归档并告知记者",
                              sid, "prod-1")
-                elif seg["status"] == "airing":
+                elif seg["status"] in ("airing", "interrupted"):
                     c.execute(
                         "UPDATE segments SET script_status='submitted', script_text=?,"
                         " script_version=script_version+1, script_submitted_sec=?, script_late=1"
                         " WHERE id=?",
                         (body.content, now, sid),
                     )
+                    state_label = "正在播出" if seg["status"] == "airing" else "被应急插播打断"
                     log_event(c, now, user, "late_script",
-                              f"「{seg['title']}」正在播出时收到新稿件 v{seg['script_version'] + 1}，"
+                              f"「{seg['title']}」{state_label}时收到新稿件 v{seg['script_version'] + 1}，"
                               "本段已被采用的开播稿件快照保持不变", sid)
                     add_todo(c, now, f"「{seg['title']}」开播后收到迟交稿，核对哪些内容可口头补充",
                              sid, "prod-1")
@@ -339,8 +375,8 @@ def create_app() -> FastAPI:
                 seg = dict(c.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone() or {})
                 if not seg:
                     raise HTTPException(404, "内容不存在")
-                if seg["status"] in ("airing", "aired"):
-                    raise HTTPException(409, "已开播/已播段的稿件只可归档，不能退回改写")
+                if seg["status"] in ("airing", "aired", "interrupted"):
+                    raise HTTPException(409, "已开播/已播/被打断段的稿件只可归档，不能退回改写")
                 if seg["script_status"] not in ("submitted", "returned"):
                     raise HTTPException(409, "尚未交稿，无需退回")
                 c.execute(
@@ -364,8 +400,8 @@ def create_app() -> FastAPI:
                 seg = dict(c.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone() or {})
                 if not seg:
                     raise HTTPException(404, "内容不存在")
-                if seg["status"] in ("airing", "aired"):
-                    raise HTTPException(409, "已开播/已播段的音源状态不能回写")
+                if seg["status"] in ("airing", "aired", "interrupted"):
+                    raise HTTPException(409, "已开播/已播/被打断段的音源状态不能回写")
                 c.execute("UPDATE segments SET audio_ready=? WHERE id=?",
                           (1 if body.ready else 0, sid))
                 if seg["status"] == "withdrawn":
@@ -390,7 +426,7 @@ def create_app() -> FastAPI:
                 seg = dict(c.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone() or {})
                 if not seg:
                     raise HTTPException(404, "内容不存在")
-                if seg["status"] in ("airing", "aired"):
+                if seg["status"] in ("airing", "aired", "interrupted"):
                     raise HTTPException(409, "开播后主持提纲不可再修改")
                 pts = [p.model_dump() for p in body.points]
                 total = sum(p["sec"] for p in pts)
@@ -420,7 +456,7 @@ def create_app() -> FastAPI:
                 seg = dict(c.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone() or {})
                 if not seg:
                     raise HTTPException(404, "内容不存在")
-                if seg["status"] in ("airing", "aired"):
+                if seg["status"] in ("airing", "aired", "interrupted"):
                     raise HTTPException(409, "开播后主持提纲不可再修改")
                 pts = [p.model_dump() for p in body.points]
                 total = sum(p["sec"] for p in pts)
@@ -508,6 +544,8 @@ def create_app() -> FastAPI:
 
         Only allowed while no segment is airing and while the clock is paused,
         so it can never fabricate a fake on-air actual or rewrite past facts.
+        During an active emergency interruption it may cross the 12:12 hard
+        point — that is exactly how a missed hard point is rehearsed.
         """
         c = connect()
         try:
@@ -517,12 +555,13 @@ def create_app() -> FastAPI:
                     raise HTTPException(409, "请先暂停时钟后再推进演示时间")
                 if current_airing(c):
                     raise HTTPException(409, "有在播段时不能改写节目时钟")
-                if HARD_POINT_SEC - (now + body.seconds) < 0:
+                if HARD_POINT_SEC - (now + body.seconds) < 0 and not emg.executing_command(c):
                     raise HTTPException(409, "推进后已越过 12:12 硬点，演示时钟不越过硬点")
                 set_clock(c, now + body.seconds, False)
                 log_event(c, now + body.seconds, user, "clock",
                           f"演示：导播将已暂停的节目时钟推进 {fmt_mmss(body.seconds)}"
                           f"至 {fmt(now + body.seconds)}" + (f"，{body.note}" if body.note else ""))
+                emg.sweep(c)
                 bump_version(c)
                 return {"ok": True, "now_sec": now + body.seconds}
         finally:
@@ -534,7 +573,11 @@ def create_app() -> FastAPI:
         c = connect()
         try:
             with write_tx(c):
+                emg.sweep(c)
                 now, running = clock_now(c)
+                if emg.executing_command(c):
+                    raise HTTPException(
+                        409, "应急插播进行中，共享控制端接管各台音源，常规播出控制暂停")
                 airing = c.execute(
                     "SELECT * FROM segments WHERE program_id=? AND status='airing'",
                     (PROGRAM_ID,)).fetchone()
@@ -543,6 +586,40 @@ def create_app() -> FastAPI:
                         409,
                         f"已有在播段「{airing['title']}」（{airing['id']}），任意时刻只能有一个正式在播段",
                     )
+                intr = emg.unresolved_interrupted(c)
+                if intr:
+                    if body.segment_id != intr["id"]:
+                        raise HTTPException(
+                            409, f"有被打断的「{intr['title']}」（{intr['id']}）待处理："
+                            "先安排续播或登记不再续播，不能跳过它继续串联单")
+                    if intr["resume_offset_sec"] is None:
+                        msg = ("待主持人确认续接位置" if intr["resume_class"] != "prerecorded"
+                               else "待制片人选择安全起点")
+                        raise HTTPException(409, f"「{intr['title']}」被应急插播打断，{msg}")
+                    remaining = float(intr["duration_sec"]) - float(intr["resume_offset_sec"])
+                    if remaining <= 0:
+                        raise HTTPException(
+                            409, "续接位置已到段尾，无可播内容；请制片人登记不再续播")
+                    c.execute(
+                        "INSERT INTO facts (segment_id,plan_start_sec,plan_end_sec,actual_start_sec,"
+                        "script_snapshot,script_version,outline_snapshot,outline_version,started_by,"
+                        "resumed_from_sec) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (intr["id"], now, now + remaining, now,
+                         intr["script_text"], intr["script_version"], intr["outline_text"],
+                         intr["outline_version"], user["id"], intr["resume_offset_sec"]),
+                    )
+                    c.execute("UPDATE segments SET status='airing' WHERE id=?", (intr["id"],))
+                    if not running:
+                        set_clock(c, now, True)
+                        log_event(c, now, user, "clock",
+                                  f"续播「{intr['title']}」，节目时钟自 {fmt(now)} 恢复走动")
+                    log_event(c, now, user, "segment_resume",
+                              f"导播 {user['name']} 从 {fmt_mmss(intr['resume_offset_sec'])} 处续播"
+                              f"「{intr['title']}」（{intr['id']}），剩余 {fmt_mmss(remaining)}",
+                              intr["id"])
+                    bump_version(c)
+                    return {"ok": True, "now_sec": now, "segment_id": intr["id"],
+                            "resumed_from_sec": intr["resume_offset_sec"]}
                 planned = planned_segments(c)
                 if not planned or planned[0]["id"] != body.segment_id:
                     nxt = planned[0]["id"] if planned else "无"
@@ -617,6 +694,94 @@ def create_app() -> FastAPI:
                                  f"{fmt_mmss(p['gap_sec'])}，需制片人批准恢复方案", seg["id"], "prod-1")
                 bump_version(c)
                 return {"ok": True, "now_sec": now, "actual_sec": dur, "overrun_sec": max(0, over)}
+        finally:
+            c.close()
+
+    # ---------------------------------------------------------------- resume
+    def _interrupted_or_409(c, sid: str):
+        seg = c.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone()
+        if not seg:
+            raise HTTPException(404, "内容不存在")
+        seg = dict(seg)
+        if seg["status"] != "interrupted" or seg.get("disposition") is not None:
+            raise HTTPException(409, "该段不在被打断待处理状态")
+        return seg
+
+    @app.post("/api/segments/{sid}/resume/confirm")
+    def resume_confirm(sid: str, body: ResumeConfirmIn, user=Depends(require("host"))):
+        """访谈/直播类被打断段：主持人确认续接位置。"""
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                seg = _interrupted_or_409(c, sid)
+                if seg["resume_class"] == "prerecorded":
+                    raise HTTPException(409, "预录段由制片人选择安全起点重播，不需主持确认续接")
+                if body.offset_sec >= float(seg["duration_sec"]):
+                    raise HTTPException(409, "续接位置已到段尾，无可播内容；请制片人登记不再续播")
+                c.execute(
+                    "UPDATE segments SET resume_offset_sec=?, resume_note=?, resume_by=? WHERE id=?",
+                    (body.offset_sec, body.note, user["id"], sid),
+                )
+                log_event(c, now, user, "resume_confirmed",
+                          f"主持人确认「{seg['title']}」从 {fmt_mmss(body.offset_sec)} 处续接"
+                          f"（被打断于 {fmt_mmss(seg['interrupted_offset_sec'] or 0)}）"
+                          + (f"：{body.note}" if body.note else ""), sid)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/segments/{sid}/resume/safe-point")
+    def resume_safe_point(sid: str, body: SafePointIn, user=Depends(require("producer"))):
+        """预录被打断段：制片人按事先标记的安全起点安排重播。"""
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                seg = _interrupted_or_409(c, sid)
+                if seg["resume_class"] != "prerecorded":
+                    raise HTTPException(409, "只有预录段按安全起点重播；访谈类由主持人确认续接位置")
+                marks = {float(p["sec"]): p["label"] for p in
+                         json.loads(seg["safe_points"] or "[]")}
+                if float(body.offset_sec) not in marks:
+                    raise HTTPException(
+                        409, "只能选择事先标记的安全起点："
+                        + "、".join(f"{fmt_mmss(k)}（{v}）" for k, v in marks.items()))
+                if body.offset_sec >= float(seg["duration_sec"]):
+                    raise HTTPException(409, "安全起点已到段尾，无可播内容")
+                c.execute(
+                    "UPDATE segments SET resume_offset_sec=?, resume_note=?, resume_by=? WHERE id=?",
+                    (body.offset_sec, f"按安全起点「{marks[float(body.offset_sec)]}」重播",
+                     user["id"], sid),
+                )
+                log_event(c, now, user, "resume_safe_point",
+                          f"制片人安排「{seg['title']}」从安全起点 "
+                          f"{fmt_mmss(body.offset_sec)}（{marks[float(body.offset_sec)]}）重播", sid)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/segments/{sid}/resume/abandon")
+    def resume_abandon(sid: str, body: AbandonIn, user=Depends(require("producer"))):
+        """制片人登记被打断段不再续播（保留打断事实，不改写为已播或未播）。"""
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                seg = _interrupted_or_409(c, sid)
+                c.execute(
+                    "UPDATE segments SET disposition='not_resumed', unplayed_reason=? WHERE id=?",
+                    (f"被应急插播打断于 {fmt_mmss(seg['interrupted_offset_sec'] or 0)}，"
+                     f"制片人登记不再续播：{body.reason}", sid),
+                )
+                log_event(c, now, user, "resume_abandoned",
+                          f"制片人登记「{seg['title']}」不再续播：{body.reason}", sid)
+                add_todo(c, now, f"「{seg['title']}」被打断后不再续播，串联单从下一条继续",
+                         sid, "prod-1")
+                bump_version(c)
+                return {"ok": True}
         finally:
             c.close()
 

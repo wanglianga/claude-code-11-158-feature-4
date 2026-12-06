@@ -7,11 +7,14 @@ import ProducerDesk from "./components/ProducerDesk";
 import ReporterDesk from "./components/ReporterDesk";
 import HostDesk from "./components/HostDesk";
 import DirectorDesk from "./components/DirectorDesk";
+import EmergencyDesk from "./components/EmergencyDesk";
+import DutyDesk from "./components/DutyDesk";
+import RecoveryDesk from "./components/RecoveryDesk";
 import Rundown from "./components/Rundown";
 import FactsPanel from "./components/FactsPanel";
 import Handover from "./components/Handover";
 
-type Tab = "rundown" | "producer" | "reporter" | "host" | "director" | "facts" | "handover";
+type Tab = "rundown" | "producer" | "reporter" | "host" | "director" | "emergency" | "duty" | "recovery" | "facts" | "handover";
 
 interface Toast {
   id: number;
@@ -20,10 +23,13 @@ interface Toast {
 }
 
 const ROLE_TABS: Record<string, Tab[]> = {
-  producer: ["producer", "reporter", "host", "director"],
+  producer: ["producer", "recovery", "emergency", "duty", "reporter", "host", "director"],
   reporter: ["reporter"],
   host: ["host"],
-  director: ["director"],
+  director: ["director", "duty"],
+  editor: ["emergency"],
+  signatory: ["emergency"],
+  duty: ["duty"],
 };
 
 const TAB_LABEL: Record<Tab, string> = {
@@ -32,6 +38,9 @@ const TAB_LABEL: Record<Tab, string> = {
   reporter: "记者稿件",
   host: "主持提纲",
   director: "导播控制",
+  emergency: "应急办理",
+  duty: "应急值班",
+  recovery: "恢复编排",
   facts: "播出记录",
   handover: "交班待办",
 };
@@ -137,6 +146,8 @@ export default function App() {
   }
 
   const tabs: Tab[] = ["rundown", ...(ROLE_TABS[state.user.role] ?? []), "facts", "handover"];
+  const executingCmd = state.emergency.commands.find((c) => c.status === "executing") ?? null;
+  const pendingEmergency = state.emergency.commands.some((c) => c.status === "signed" || c.status === "executing");
 
   return (
     <div className="app">
@@ -171,12 +182,30 @@ export default function App() {
         <span className={`conn ${connected ? "on" : ""}`}>{connected ? "实时同步中" : "轮询同步中"}</span>
       </div>
 
+      {state.emergency.executing_command_id && (
+        <div className="emergency-banner">
+          <span className="live-dot on" />
+          应急插播中：<b>{state.emergency.executing_command_id}</b>
+          {" · "}{executingCmd?.region ?? ""}
+          {" · 已播 "}{fmtDur(executingCmd?.elapsed_air_sec ?? 0)} / 最长 {fmtDur(executingCmd?.max_air_sec ?? 0)}
+          {" · 各台已切入应急来源"}
+        </div>
+      )}
+      {state.interrupted && !state.emergency.executing_command_id && (
+        <div className="emergency-banner calm">
+          被打断待安排：<b>{state.interrupted.id} {state.interrupted.title}</b>
+          {" · "}{state.interrupted.resume_class === "prerecorded" ? "待制片人选择安全起点" : "待主持人确认续接位置"}
+        </div>
+      )}
+
       <nav className="tabs">
         {tabs.map((t) => (
           <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
             {TAB_LABEL[t]}
             {t === "handover" && openTodos(state) > 0 && <span className="badge">{openTodos(state)}</span>}
             {t === "director" && state.recovery.unrecoverable && <span className="badge warn">!</span>}
+            {t === "duty" && pendingEmergency && <span className="badge warn">!</span>}
+            {t === "recovery" && state.interrupted && <span className="badge warn">!</span>}
           </button>
         ))}
       </nav>
@@ -187,6 +216,9 @@ export default function App() {
         {tab === "reporter" && <ReporterDesk state={state} run={run} />}
         {tab === "host" && <HostDesk state={state} run={run} />}
         {tab === "director" && <DirectorDesk state={state} run={run} />}
+        {tab === "emergency" && <EmergencyDesk state={state} run={run} />}
+        {tab === "duty" && <DutyDesk state={state} run={run} />}
+        {tab === "recovery" && <RecoveryDesk state={state} run={run} />}
         {tab === "facts" && <FactsPanel state={state} />}
         {tab === "handover" && <Handover state={state} run={run} />}
       </main>

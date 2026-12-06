@@ -8,6 +8,7 @@ the walkthrough is deterministic and leaves the demo database untouched.
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 HARD = 12 * 3600 + 12 * 60
 PASS, FAIL = 0, 0
@@ -79,6 +81,22 @@ class Server:
 
     def state(self, token="prod-token"):
         return self.call("GET", "/api/state", token)[1]
+
+    def set_clock(self, sec, running=False):
+        conn = sqlite3.connect(self.db)
+        conn.execute(
+            "UPDATE programs SET clock_sec=?, clock_running=?, clock_real_ms=? WHERE id='live-1200'",
+            (float(sec), 1 if running else 0, int(time.time() * 1000)))
+        conn.commit()
+        conn.close()
+
+    def consent(self, cid, token, intent, bh):
+        return self.call("POST", f"/api/emergency/commands/{cid}/consents", token,
+                         {"consent_id": uuid.uuid4().hex, "intent": intent, "body_hash": bh})
+
+    def quorum(self, cid, bh, intent="start", t1="duty1-token", t2="duty2-token"):
+        self.consent(cid, t1, intent, bh)
+        return self.consent(cid, t2, intent, bh)
 
     # helpers ------------------------------------------------------------
     def prepare(self):
@@ -273,8 +291,126 @@ def scenario_late_show_unrecoverable():
         s.stop()
 
 
+def scenario_emergency():
+    print("\n== 场景 D：应急插播全流程（签发→会签打断→续接恢复→更正→硬点缺播）")
+    s = Server(8114).start()
+    BASE = 12 * 3600 + 4 * 60
+    try:
+        st = s.state("duty1-token")
+        em = st["emergency"]
+        check("种子通知为草稿（未签发）", em["notices"][0]["status"] == "draft")
+        check("未签发时没有可执行命令", em["commands"] == [])
+        check("未签发不得开播（无命令可同意）",
+              s.consent("EC-001", "duty1-token", "start", "x")[0] == 404)
+
+        code, r = s.call("POST", "/api/emergency/notices/EN-001/sign", "sign-token")
+        check("签发员签发生成不可改命令", code == 200 and r["command_id"] == "EC-001")
+        cid, bh = r["command_id"], r["body_hash"]
+        check("已签发通知正文不可改",
+              s.call("PUT", "/api/emergency/notices/EN-001", "edit-token",
+                     {"region": "滨江区（虚构区域）", "body": "改几个字",
+                      "station_ids": ["ST-1"], "valid_from_sec": BASE,
+                      "valid_to_sec": BASE + 600, "max_air_sec": 180})[0] == 409)
+
+        st = s.state("prod-token")
+        cmd = st["emergency"]["commands"][0]
+        check("值班员不在线时明确不可执行",
+              cmd["executability"]["ok"] is False
+              and any("在线值班员不足" in x for x in cmd["executability"]["reasons"]),
+              cmd["executability"])
+
+        # S09 开播，时钟走到 12:05:30（已播 90 秒）
+        s.call("POST", "/api/segments/S10/script", "rep2-token",
+               {"content": "高温橙色预警，电网启动有序用电。"})
+        s.call("POST", "/api/segments/S10/audio", "rep2-token", {"ready": True})
+        s.call("POST", "/api/segments/S11/audio", "rep1-token", {"ready": True})
+        s.call("POST", "/api/segments/S09/outline/confirm", "host-token",
+               {"text": "三问提纲", "points": [{"key": "p1", "label": "三问", "sec": 180}]})
+        s.call("POST", "/api/segments/S10/outline/confirm", "host-token",
+               {"text": "两条提纲", "points": [{"key": "p1", "label": "两条", "sec": 180}]})
+        check("S09 开播", s.call("POST", "/api/director/start", "dir1-token",
+                                   {"segment_id": "S09"})[0] == 200)
+        s.set_clock(BASE + 90, True)
+
+        # 单人重复批准不计入；第二同意针对另一正文不计入
+        s.consent(cid, "duty1-token", "start", bh)
+        check("单人重复批准被拒",
+              s.call("POST", f"/api/emergency/commands/{cid}/consents", "duty1-token",
+                     {"consent_id": uuid.uuid4().hex, "intent": "start", "body_hash": bh})[0] == 409)
+        check("针对另一正文的同意不计入",
+              s.consent(cid, "duty2-token", "start", "ffffeeee00001111")[0] == 409)
+        st = s.state("duty2-token")
+        check("会签仍为 1/2，未开播", st["emergency"]["commands"][0]["quorum"]["start"] == 1
+              and st["emergency"]["executing_command_id"] is None)
+
+        code, r = s.consent(cid, "duty2-token", "start", bh)
+        check("第二人同意后会签开播", code == 200 and r.get("executed") is True)
+        st = s.state("dir1-token")
+        check("三台来源均为应急", all(x["source"] == "emergency"
+                                      for x in st["emergency"]["stations"]))
+        check("S09 被打断待安排", st["interrupted"]["id"] == "S09"
+              and abs(st["interrupted"]["interrupted_offset_sec"] - 90) < 2)
+        check("应急期间常规播出暂停",
+              s.call("POST", "/api/director/start", "dir1-token", {"segment_id": "S10"})[0] == 409)
+        check("迟到同意幂等查询可用",
+              s.call("GET", "/api/emergency/control", "duty1-token")[1]["executing_command_id"] == cid)
+
+        check("主持人确认续接位置",
+              s.call("POST", "/api/segments/S09/resume/confirm", "host-token",
+                     {"offset_sec": 90, "note": "从第二问继续"})[0] == 200)
+        s.quorum(cid, bh, "stop")
+        st = s.state("dir1-token")
+        check("插播结束各台切回节目", all(x["source"] == "program"
+                                          for x in st["emergency"]["stations"]))
+        check("每台一段实际插播区间",
+              len([i for i in st["emergency"]["intervals"] if i["command_id"] == cid]) == 3)
+
+        code, r = s.call("POST", "/api/director/start", "dir1-token", {"segment_id": "S09"})
+        check("从 90 秒处续播 S09", code == 200 and r.get("resumed_from_sec") == 90)
+        s.call("POST", "/api/director/stop", "dir1-token", {})
+        st = s.state("dir1-token")
+        facts = [f for f in st["facts"] if f["segment_id"] == "S09"]
+        check("S09 留下打断+续播两条事实", len(facts) == 2
+              and facts[0]["interrupted"] == 1 and facts[1]["resumed_from_sec"] == 90)
+        check("不自动从头跑串联单：S10 仍待播", st["next"]["id"] == "S10")
+
+        # 更正：重新审核并引用被替代命令；已播区间追加公开更正标记
+        code, r = s.call("POST", "/api/emergency/notices/EN-001/corrections", "edit-token",
+                         {"body": "【虚构文本】更正后的应急通知正文。",
+                          "correction_note": "公开更正：前文管制路段有误。"})
+        check("编辑办理更正生成新草稿", code == 200)
+        nid2 = r["notice_id"]
+        code, r = s.call("POST", f"/api/emergency/notices/{nid2}/sign", "sign-token")
+        cid2, bh2 = r["command_id"], r["body_hash"]
+        st = s.state("duty1-token")
+        cmds = {c["id"]: c for c in st["emergency"]["commands"]}
+        check("更正命令引用被替代命令", cmds[cid2]["supersedes_command_id"] == cid)
+        check("已播错误区间追加公开更正标记且记录不改写",
+              all(i["corrected_by"] == cid2 for i in st["emergency"]["intervals"]
+                  if i["command_id"] == cid))
+        check("旧通知迟到的同意被拒",
+              s.consent(cid, "duty3-token", "start", bh)[0] == 409)
+
+        # 更正命令开播 → 越过硬点 → 台号缺播登记
+        s.quorum(cid2, bh2, "start")
+        s.call("POST", "/api/clock/pause", "dir1-token", {})
+        code, _ = s.call("POST", "/api/clock/advance", "dir1-token",
+                         {"seconds": 480, "note": "插播越过硬点"})
+        check("应急期间允许演示越过硬点", code == 200)
+        st = s.state("dir1-token")
+        s12 = next(x for x in st["segments"] if x["id"] == "S12")
+        check("硬点错过登记缺播", s12["status"] == "missed" and "缺播" in s12["unplayed_reason"])
+        check("超过最长连续播报自动切回",
+              st["emergency"]["commands"][1]["end_reason"] == "max_air")
+        check("缺播段不能再开播",
+              s.call("POST", "/api/director/start", "dir1-token", {"segment_id": "S12"})[0] == 409)
+    finally:
+        s.stop()
+
+
 def main():
-    for fn in (scenario_compress_and_live, scenario_withdraw, scenario_late_show_unrecoverable):
+    for fn in (scenario_compress_and_live, scenario_withdraw, scenario_late_show_unrecoverable,
+               scenario_emergency):
         fn()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1

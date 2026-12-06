@@ -3,10 +3,25 @@ import { fmt, mmss, SCRIPT_LABEL, OUTLINE_LABEL } from "../format";
 
 export default function Rundown({ state }: { state: AppState }) {
   const withdrawn = state.segments.filter((s) => s.status === "withdrawn");
+  const missed = state.segments.filter((s) => s.status === "missed");
   const planned = state.schedule;
 
   return (
     <div className="rundown">
+      {state.interrupted && (
+        <section className="interrupted-box">
+          <h2>被打断待处理</h2>
+          <p>
+            <b>{state.interrupted.id} {state.interrupted.title}</b>
+            {" 在 "}{mmss(state.interrupted.interrupted_offset_sec ?? 0)}{" 处被应急插播打断；"}
+            {state.interrupted.resume_class === "prerecorded"
+              ? "预录段由制片人在「恢复编排」选择安全起点重播。"
+              : "访谈/直播类由主持人在「主持提纲」确认续接位置。"}
+            {state.interrupted.resume_offset_sec !== null &&
+              ` 已安排从 ${mmss(state.interrupted.resume_offset_sec)} 处续播。`}
+          </p>
+        </section>
+      )}
       <section>
         <h2>串联单 · {state.program.air_date} · {state.program.title}</h2>
         <p className="muted">
@@ -24,6 +39,30 @@ export default function Rundown({ state }: { state: AppState }) {
         <section>
           <h2>已撤出 / 未播去向</h2>
           <WithdrawTable segments={withdrawn} state={state} />
+        </section>
+      )}
+
+      {missed.length > 0 && (
+        <section>
+          <h2>硬点缺播登记</h2>
+          <table className="table compact">
+            <thead>
+              <tr>
+                <th>编号 / 栏目</th>
+                <th>原计划窗口</th>
+                <th>缺播原因</th>
+              </tr>
+            </thead>
+            <tbody>
+              {missed.map((s) => (
+                <tr key={s.id}>
+                  <td><b>{s.id}</b> {s.title}</td>
+                  <td>{fmt(s.baseline_start_sec)}–{fmt(s.baseline_end_sec)}</td>
+                  <td className="mini">{s.unplayed_reason}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </section>
       )}
 
@@ -158,6 +197,10 @@ export function FactsTable({ state }: { state: AppState }) {
               <td>{f.seq}</td>
               <td>
                 <b>{f.segment_id}</b> {f.title}
+                {f.interrupted === 1 && <span className="tag hard">被打断</span>}
+                {f.resumed_from_sec !== null && (
+                  <span className="tag comp">自 {mmss(f.resumed_from_sec)} 续播</span>
+                )}
               </td>
               <td>
                 {fmt(f.plan_start_sec)}–{fmt(f.plan_end_sec)}
